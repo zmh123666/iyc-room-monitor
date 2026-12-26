@@ -1,0 +1,55 @@
+name: IYC Room Availability Monitor
+
+on:
+  schedule:
+    # Run every 5 minutes, 3 rounds spaced by 90s (~1.5 min effective cadence)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_test_email:
+        description: "Send a test email even if no rooms are available"
+        type: boolean
+        default: false
+
+concurrency:
+  group: iyc-room-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Isha Yoga Center availability
+        id: monitor
+        env:
+          SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.163.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '465' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          SEND_TEST_EMAIL: ${{ inputs.send_test_email || 'false' }}
+          WRITE_STATE_FILE: "true"
+          POLL_ROUNDS: "3"
+          POLL_INTERVAL_SECONDS: "90"
+        run: python3 monitor.py
+
+      - name: Persist deduplication state if changed
+        run: |
+          if [ -n "$(git status --porcelain .last_alert_sig)" ]; then
+            git config user.name "iyc-room-monitor"
+            git config user.email "actions@github.com"
+            git add .last_alert_sig
+            git commit -m "chore: update alert state"
+            git push
+          fi
