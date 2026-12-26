@@ -30,17 +30,19 @@ FALLBACK_VISIBLE_IDS = {
 }
 
 # Step 1: Always check the 4 individual nights (lightweight: 4 requests/round)
+# Tuple: (day_key, label, checkin, checkout, alert_on_single_night)
 SINGLE_NIGHTS = [
-    ("22", "单晚 1/22 晚（22→23）", "22-01-2027", "23-01-2027"),
-    ("23", "单晚 1/23 晚（23→24）", "23-01-2027", "24-01-2027"),
-    ("24", "单晚 1/24 晚（24→25）", "24-01-2027", "25-01-2027"),
-    ("25", "单晚 1/25 晚（25→26）", "25-01-2027", "26-01-2027"),
+    ("22", "单晚 1/22 晚（22→23）", "22-01-2027", "23-01-2027", False),
+    ("23", "单晚 1/23 晚（23→24）", "23-01-2027", "24-01-2027", True),
+    ("24", "单晚 1/24 晚（24→25）", "24-01-2027", "25-01-2027", True),
+    ("25", "单晚 1/25 晚（25→26）", "25-01-2027", "26-01-2027", True),
 ]
 
 # Step 2: Only query multi-night stretches if all required single nights have rooms
 MULTI_NIGHTS = [
     ("整段 1/22–1/26（4晚连住，最理想）", "22-01-2027", "26-01-2027", {"22", "23", "24", "25"}, True),
     ("整段 1/22–1/27（5晚连住）", "22-01-2027", "27-01-2027", {"22", "23", "24", "25"}, True),
+    ("后三晚 1/23–1/26（3晚连住，直连已订1/22！）", "23-01-2027", "26-01-2027", {"23", "24", "25"}, True),
     ("前段 1/22–1/24（2晚连住）", "22-01-2027", "24-01-2027", {"22", "23"}, False),
     ("后段 1/24–1/26（2晚连住）", "24-01-2027", "26-01-2027", {"24", "25"}, False),
 ]
@@ -182,13 +184,14 @@ def run_once(opener: urllib.request.OpenerDirector, visible_ids: set[str]) -> li
     hits: list[tuple[str, bool, list[dict]]] = []
     avail_days: set[str] = set()
 
-    for day_key, label, ci, co in SINGLE_NIGHTS:
+    for day_key, label, ci, co, alert_single in SINGLE_NIGHTS:
         try:
             rooms = query_window(opener, visible_ids, ci, co)
             print(f"  {label}: {[(r['name'], r['avail']) for r in rooms]}")
             if rooms:
                 avail_days.add(day_key)
-                hits.append((label, False, rooms))
+                if alert_single:
+                    hits.append((label, False, rooms))
         except Exception as exc:
             print(f"  ERROR {label}: {exc}", file=sys.stderr)
         time.sleep(1.5)
