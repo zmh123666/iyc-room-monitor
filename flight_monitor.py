@@ -84,30 +84,42 @@ def scrape_google_flights(targets: list[tuple[str, str, str, str, int]]) -> list
             )
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                # Accept consent if shown in EU/US runner
-                try:
-                    btn = page.locator("button:has-text('Accept all')").first
-                    if btn.is_visible(timeout=1500):
-                        btn.click()
-                except Exception:
-                    pass
+                # Accept Google consent page if redirected to consent.google.com
+                if "consent.google" in page.url:
+                    for sel in ["button:has-text('Accept all')", "button:has-text('Reject all')", "form button[type='submit']"]:
+                        try:
+                            b = page.locator(sel).first
+                            if b.is_visible(timeout=1500):
+                                b.click()
+                                page.wait_for_load_state("domcontentloaded", timeout=10000)
+                                break
+                        except Exception:
+                            pass
 
                 page.wait_for_function(
-                    "() => /CN¥[\\d,]+|No options matching/i.test(document.body.innerText)",
+                    "() => /(?:CN¥|¥|CNY\\s*)[\\d,]{3,}|No options matching|unusual traffic/i.test(document.body.innerText)",
                     timeout=18000,
                 )
                 page.wait_for_timeout(1200)
                 body = page.inner_text("body")
+
+                if "unusual traffic" in body.lower() or "sorry/index" in page.url:
+                    print(f"  BLOCKED by Google anti-bot on runner IP ({page.url})", file=sys.stderr)
+                    break
 
                 if "No options matching" in body:
                     print(f"  {origin}->{dest} {fdate}: no options")
                     continue
 
                 prices = sorted(
-                    {int(m.replace(",", "")) for m in re.findall(r"CN¥([\d,]+)", body)}
+                    {
+                        int(m.replace(",", ""))
+                        for m in re.findall(r"(?:CN¥|¥|CNY\s*)([\d,]{3,6})", body)
+                        if 400 <= int(m.replace(",", "")) <= 50000
+                    }
                 )
                 if not prices:
-                    print(f"  {origin}->{dest} {fdate}: no prices parsed")
+                    print(f"  {origin}->{dest} {fdate}: no prices parsed (url={page.url}, title={page.title()})")
                     continue
 
                 lowest = prices[0]
@@ -142,7 +154,10 @@ def scrape_google_flights(targets: list[tuple[str, str, str, str, int]]) -> list
                     }
                 )
             except Exception as exc:
-                print(f"  ERROR {origin}->{dest} {fdate}: {exc}", file=sys.stderr)
+                print(
+                    f"  ERROR {origin}->{dest} {fdate}: {exc} (url={page.url}, title={page.title()})",
+                    file=sys.stderr,
+                )
 
         browser.close()
     return results
