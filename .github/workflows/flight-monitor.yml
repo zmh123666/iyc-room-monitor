@@ -1,0 +1,57 @@
+name: Flight Price Trend Monitor
+
+on:
+  schedule:
+    # Twice daily: 08:30 and 20:30 Beijing time (00:30 and 12:30 UTC)
+    - cron: "30 0,12 * * *"
+  workflow_dispatch:
+    inputs:
+      send_report:
+        description: "Send price summary email right now"
+        type: boolean
+        default: true
+
+concurrency:
+  group: flight-price-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  track-flights:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright & Chromium
+        run: |
+          pip install --quiet playwright
+          playwright install chromium
+
+      - name: Scrape flight prices and update trend log
+        env:
+          SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.163.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '465' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          SEND_REPORT: ${{ inputs.send_report || 'false' }}
+        run: python3 flight_monitor.py
+
+      - name: Commit updated price history
+        run: |
+          if [ -n "$(git status --porcelain flight_history.csv)" ]; then
+            git config user.name "iyc-room-monitor"
+            git config user.email "actions@github.com"
+            git add flight_history.csv
+            git commit -m "chore: append flight price snapshot"
+            git pull --rebase origin main
+            git push origin main
+          fi
