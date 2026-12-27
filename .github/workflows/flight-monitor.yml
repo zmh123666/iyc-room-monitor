@@ -30,12 +30,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Playwright & Chromium
-        run: |
-          pip install --quiet playwright fast-flights typing_extensions
-          playwright install chromium
+      - name: Install dependencies
+        run: pip install --quiet fast-flights typing_extensions
 
-      - name: Scrape flight prices and update trend log
+      - name: Fetch flight prices and update trend log
         env:
           SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.163.com' }}
           SMTP_PORT: ${{ vars.SMTP_PORT || '465' }}

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import base64
 import csv
 import datetime as dt
 import os
@@ -11,16 +10,15 @@ import re
 import smtplib
 import ssl
 import sys
+import time
 from collections import defaultdict
 from email.message import EmailMessage
 from pathlib import Path
 
-from fast_flights import FlightQuery, Passengers, create_query
-from playwright.sync_api import sync_playwright
+from fast_flights import FlightQuery, Passengers, create_query, get_flights
 
 HISTORY_FILE = Path("flight_history.csv")
 
-# Target routes and representative return dates after Samyama (ends Feb 3, 2027)
 TARGETS = [
     ("CJB", "CAN", "2027-02-04", "结课次日/除夕前", 1500),
     ("CJB", "CAN", "2027-02-05", "除夕", 1500),
@@ -42,12 +40,11 @@ def load_history() -> dict[tuple[str, str, str], list[tuple[str, int]]]:
     if not HISTORY_FILE.exists():
         return hist
     with HISTORY_FILE.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
+        for row in csv.DictReader(f):
             try:
-                key = (row["origin"], row["dest"], row["flight_date"])
-                price = int(row["lowest_cny"])
-                hist[key].append((row["recorded_at"], price))
+                hist[(row["origin"], row["dest"], row["flight_date"])].append(
+                    (row["recorded_at"], int(row["lowest_cny"]))
+                )
             except Exception:
                 continue
     return hist
@@ -64,113 +61,63 @@ def append_history(rows: list[dict]) -> None:
             writer.writerow(r)
 
 
-def make_google_flights_url(origin: str, dest: str, date_iso: str) -> str:
-    q = create_query(
-        flights=[FlightQuery(date=date_iso, from_airport=origin, to_airport=dest)],
-        trip="one-way",
-        seat="economy",
-        passengers=Passengers(adults=1),
-        language="en",
-        currency="CNY",
-    )
-    return q.url()
+def parse_price(raw) -> int | None:
+    if isinstance(raw, (int, float)):
+        return int(round(raw))
+    m = re.search(r"([\d,]+)", str(raw or ""))
+    return int(m.group(1).replace(",", "")) if m else None
 
 
-def scrape_google_flights(targets: list[tuple[str, str, str, str, int]]) -> list[dict]:
+def fetch_all(targets: list[tuple[str, str, str, str, int]]) -> list[dict]:
     results: list[dict] = []
     now_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M")
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            locale="en-US",
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
+    for origin, dest, fdate, note, threshold in targets:
+        q = create_query(
+            flights=[FlightQuery(date=fdate, from_airport=origin, to_airport=dest)],
+            trip="one-way",
+            seat="economy",
+            passengers=Passengers(adults=1),
+            language="en",
+            currency="CNY",
         )
-        page = context.new_page()
-
-        for origin, dest, fdate, note, threshold in targets:
-            url = make_google_flights_url(origin, dest, fdate)
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                # Accept Google consent page if redirected to consent.google.com
-                if "consent.google" in page.url:
-                    for sel in ["button:has-text('Accept all')", "button:has-text('Reject all')", "form button[type='submit']"]:
-                        try:
-                            b = page.locator(sel).first
-                            if b.is_visible(timeout=1500):
-                                b.click()
-                                page.wait_for_load_state("domcontentloaded", timeout=10000)
-                                break
-                        except Exception:
-                            pass
-
-                page.wait_for_function(
-                    "() => /(?:CN¥|¥|CNY\\s*)[\\d,]{3,}|No options matching|unusual traffic/i.test(document.body.innerText)",
-                    timeout=18000,
-                )
-                page.wait_for_timeout(1200)
-                body = page.inner_text("body")
-
-                if "unusual traffic" in body.lower() or "sorry/index" in page.url:
-                    print(f"  BLOCKED by Google anti-bot on runner IP ({page.url})", file=sys.stderr)
-                    break
-
-                if "No options matching" in body:
-                    print(f"  {origin}->{dest} {fdate}: no options")
-                    continue
-
-                prices = sorted(
-                    {
-                        int(m.replace(",", ""))
-                        for m in re.findall(r"(?:CN¥|¥|CNY\s*)([\d,]{3,6})", body)
-                        if 400 <= int(m.replace(",", "")) <= 50000
-                    }
-                )
-                if not prices:
-                    print(f"  {origin}->{dest} {fdate}: no prices parsed (url={page.url}, title={page.title()})")
-                    continue
-
-                lowest = prices[0]
-                # Try to capture airline & duration near first flight result
-                airline = "Unknown"
-                duration = ""
-                for candidate in [
-                    "IndiGo", "Scoot", "Air India", "Singapore Airlines",
-                    "Cathay Pacific", "China Southern", "China Eastern",
-                    "Air China", "Batik Air", "AirAsia", "Malaysia Airlines", "Thai Airways",
-                ]:
-                    if candidate in body:
-                        airline = candidate
-                        break
-                dur_m = re.search(r"(\d+\s*hr(?:\s*\d+\s*min)?)", body)
-                if dur_m:
-                    duration = dur_m.group(1)
-
-                print(f"  {origin}->{dest} {fdate} ({note}): CN¥{lowest} | {airline} | {duration}")
-                results.append(
-                    {
-                        "recorded_at": now_bj,
-                        "origin": origin,
-                        "dest": dest,
-                        "flight_date": fdate,
-                        "note": note,
-                        "threshold": threshold,
-                        "lowest_cny": lowest,
-                        "airline": airline,
-                        "duration": duration,
-                        "url": url,
-                    }
-                )
-            except Exception as exc:
-                print(
-                    f"  ERROR {origin}->{dest} {fdate}: {exc} (url={page.url}, title={page.title()})",
-                    file=sys.stderr,
-                )
-
-        browser.close()
+        url = q.url()
+        try:
+            flights = list(get_flights(q) or [])
+            parsed = []
+            for f in flights:
+                p = parse_price(getattr(f, "price", None))
+                if p and 400 <= p <= 50000:
+                    airlines = getattr(f, "airlines", None) or getattr(f, "name", None) or ""
+                    if isinstance(airlines, list):
+                        airlines = ", ".join(str(a) for a in airlines)
+                    dur = getattr(f, "duration", "")
+                    if isinstance(dur, int):
+                        dur = f"{dur // 60}h{dur % 60:02d}m"
+                    parsed.append((p, str(airlines), str(dur)))
+            if not parsed:
+                print(f"  {origin}->{dest} {fdate}: 0 flights parsed")
+                continue
+            parsed.sort(key=lambda x: x[0])
+            lowest, airline, duration = parsed[0]
+            print(f"  {origin}->{dest} {fdate} ({note}): CN¥{lowest} | {airline} | {duration}")
+            results.append(
+                {
+                    "recorded_at": now_bj,
+                    "origin": origin,
+                    "dest": dest,
+                    "flight_date": fdate,
+                    "note": note,
+                    "threshold": threshold,
+                    "lowest_cny": lowest,
+                    "airline": airline,
+                    "duration": duration,
+                    "url": url,
+                }
+            )
+        except Exception as exc:
+            print(f"  ERROR {origin}->{dest} {fdate}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        time.sleep(1.5)
     return results
 
 
@@ -211,16 +158,15 @@ def main() -> int:
         return 0
 
     now_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
-    is_weekly_digest = (now_bj.weekday() == 6 and now_bj.hour >= 18)  # Sunday evening Beijing time
+    is_weekly_digest = (now_bj.weekday() == 6 and now_bj.hour >= 18)
 
     hist = load_history()
-    print(f"[{now_bj.strftime('%Y-%m-%d %H:%M')} 北京时间] Checking {len(TARGETS)} flight targets...")
-    latest = scrape_google_flights(TARGETS)
+    print(f"[{now_bj.strftime('%Y-%m-%d %H:%M')} 北京时间] Checking {len(TARGETS)} flight targets via fast-flights...")
+    latest = fetch_all(TARGETS)
     if not latest:
-        print("No flight prices fetched this run.")
-        return 0
+        print("No flight prices fetched this run.", file=sys.stderr)
+        return 1
 
-    # Analyze drops / new lows / threshold hits
     alerts: list[str] = []
     rows_html: list[str] = []
     rows_text: list[str] = []
@@ -274,9 +220,8 @@ def main() -> int:
         ]
     )
 
-    should_email = force_report or bool(alerts) or is_weekly_digest
-    if not should_email:
-        print("History updated. No significant price drop or weekly digest trigger.")
+    if not (force_report or alerts or is_weekly_digest):
+        print("History updated. No alert triggered.")
         return 0
 
     if alerts:
