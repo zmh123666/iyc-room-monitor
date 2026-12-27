@@ -15,6 +15,7 @@ from collections import defaultdict
 from email.message import EmailMessage
 from pathlib import Path
 
+from fast_flights import FlightQuery, Passengers, create_query
 from playwright.sync_api import sync_playwright
 
 HISTORY_FILE = Path("flight_history.csv")
@@ -63,33 +64,16 @@ def append_history(rows: list[dict]) -> None:
             writer.writerow(r)
 
 
-def _varint(n: int) -> bytes:
-    out = bytearray()
-    while True:
-        b = n & 0x7F
-        n >>= 7
-        out.append(b | 0x80 if n else b)
-        if not n:
-            break
-    return bytes(out)
-
-
-def _fv(num: int, val: int) -> bytes:
-    return _varint((num << 3) | 0) + _varint(val)
-
-
-def _fb(num: int, b: str | bytes) -> bytes:
-    raw = b.encode("utf-8") if isinstance(b, str) else b
-    return _varint((num << 3) | 2) + _varint(len(raw)) + raw
-
-
 def make_google_flights_url(origin: str, dest: str, date_iso: str) -> str:
-    src = _fv(1, 1) + _fb(2, origin)
-    dst = _fv(1, 1) + _fb(2, dest)
-    leg = _fb(2, date_iso) + _fb(13, src) + _fb(14, dst)
-    msg = _fv(1, 28) + _fv(2, 2) + _fb(3, leg) + _fv(8, 1) + _fv(9, 1) + _fv(19, 2)
-    tfs = base64.urlsafe_b64encode(msg).decode("ascii").rstrip("=")
-    return f"https://www.google.com/travel/flights/search?tfs={tfs}&curr=CNY&hl=en"
+    q = create_query(
+        flights=[FlightQuery(date=date_iso, from_airport=origin, to_airport=dest)],
+        trip="one-way",
+        seat="economy",
+        passengers=Passengers(adults=1),
+        language="en",
+        currency="CNY",
+    )
+    return q.url()
 
 
 def scrape_google_flights(targets: list[tuple[str, str, str, str, int]]) -> list[dict]:

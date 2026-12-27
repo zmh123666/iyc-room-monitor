@@ -32,7 +32,7 @@ jobs:
 
       - name: Install Playwright & Chromium
         run: |
-          pip install --quiet playwright
+          pip install --quiet playwright fast-flights typing_extensions
           playwright install chromium
 
       - name: Scrape flight prices and update trend log
